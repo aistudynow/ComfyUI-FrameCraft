@@ -1,0 +1,26 @@
+[project]
+name = "framecraft-nodes"
+description = "ComfyUI-FrameCraft: 62 visual studio nodes for ComfyUI across framing, transform stage, video clips, FlashVSR upscale, optical flow FPS, audio trim & voice DSP, Touch/SAM3 & prompt masking, LaMa cleanup, Krea 2 outpaint, LoRA stacks, layout canvas, 3D camera tools, and workflow utilities."
+version = "1.0.0"
+license = { text = "MIT License" }
+
+keywords = [
+    "comfyui", "framecraft", "nodes", "image", "video", "crop", "rotate",
+    "outpaint", "inpaint", "crop and stitch", "edit guard", "realign",
+    "mask", "segment", "cutout", "color transfer", "film grain", "detail restore",
+    "tiled upscale", "lora stack", "strength curve", "compare", "save image",
+    "save video", "load video", "switchboard", "workflow note", "canvas size",
+]
+
+classifiers = ["Operating System :: OS Independent"]
+dependencies = []
+
+[project.optional-dependencies]
+guided-filter = ["opencv-contrib-python"]
+matting = ["pymatting>=1.1"]
+jxl = ["pillow-jxl-plugin"]
+
+[tool.comfy]
+PublisherId = "framecraft"
+DisplayName = "FrameCraft"
+requires-comfyui = ">=0.27.1"
