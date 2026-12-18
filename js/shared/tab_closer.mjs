@@ -16,14 +16,6 @@ const TAB_ITEM_SELECTOR = [
   "[data-workflow]",
 ].join(",");
 
-const CLOSE_BTN_SELECTOR = [
-  '[data-testid="close-workflow-button"]',
-  ".close-button",
-  'button[aria-label*="Close" i]',
-  'button[title*="Close" i]',
-  '[data-testid*="close"]',
-].join(",");
-
 export function normalizeTabOptions({ scope = "all_tabs", forceDiscard = true } = {}) {
   return {
     scope: scope === "keep_active" ? "keep_active" : "all_tabs",
@@ -70,7 +62,7 @@ export function resolveWorkflowManagers({
 }
 
 export function readOpenWorkflows(mgr) {
-  const raw = mgr?.openWorkflows ?? mgr?.workflows ?? [];
+  const raw = mgr?.openWorkflows ?? [];
   return Array.isArray(raw) ? [...raw] : [...raw];
 }
 
@@ -85,37 +77,11 @@ export function selectTabsToClose(workflows, activeWorkflow, scope = "all_tabs")
   }
 
   const others = unique.filter((wf) => !sameWorkflow(wf, activeWorkflow));
-  if (scope === "keep_active") return others;
+  if (scope === "keep_active") return activeWorkflow ? others : [];
 
   // Close background tabs first so closing the active tab happens once at the end.
   const active = unique.filter((wf) => sameWorkflow(wf, activeWorkflow));
   return [...others, ...active];
-}
-
-function prepareForceDiscard(wf, mgr, forceDiscard, doc) {
-  if (!forceDiscard) return;
-  try {
-    if (wf && "isModified" in wf) wf.isModified = false;
-  } catch {
-    // Ignore read-only workflow objects.
-  }
-  try {
-    mgr?.removeDraft?.(wf);
-  } catch {
-    // Ignore if manager has no draft helper.
-  }
-  if (typeof wf?.path === "string") {
-    try {
-      resolvePiniaStore(doc, "workflowDraft")?.removeDraft?.(wf.path);
-    } catch {
-      // Ignore if Pinia draft store is unavailable.
-    }
-  }
-  try {
-    wf?.removeDraft?.();
-  } catch {
-    // Ignore.
-  }
 }
 
 function queryDomTabs(doc) {
@@ -133,56 +99,6 @@ function queryDomTabs(doc) {
     }
   }
   return tabs;
-}
-
-function isDomTabActive(el) {
-  if (!el) return false;
-  if (el.getAttribute?.("aria-selected") === "true") return true;
-  if (el.getAttribute?.("aria-pressed") === "true") return true;
-  if (el.getAttribute?.("data-p-active") === "true") return true;
-  if (el.dataset?.active === "true" || el.dataset?.state === "active") return true;
-  const cls = el.classList;
-  if (cls?.contains?.("p-togglebutton-checked") || cls?.contains?.("active")) return true;
-  return false;
-}
-
-function closeViaDomTabs({ doc, win, scope, forceDiscard }) {
-  const tabs = queryDomTabs(doc);
-  if (!tabs.length) return 0;
-  const targets = [];
-  const activeTabs = [];
-  for (const tab of tabs) {
-    if (isDomTabActive(tab)) activeTabs.push(tab);
-    else targets.push(tab);
-  }
-  if (scope === "all_tabs") targets.push(...activeTabs);
-
-  let closed = 0;
-  const dispatchShift = (type) => {
-    if (!forceDiscard || !win?.KeyboardEvent) return;
-    try {
-      win.dispatchEvent(new win.KeyboardEvent(type, { key: "Shift", code: "ShiftLeft", shiftKey: true, bubbles: true }));
-    } catch {
-      // Ignore synthetic key failures.
-    }
-  };
-
-  dispatchShift("keydown");
-  try {
-    for (const tab of targets) {
-      const btn = tab.querySelector?.(CLOSE_BTN_SELECTOR);
-      if (!btn) continue;
-      if (win?.MouseEvent) {
-        btn.dispatchEvent?.(new win.MouseEvent("click", { bubbles: true, cancelable: true, shiftKey: forceDiscard }));
-      } else {
-        btn.click?.();
-      }
-      closed += 1;
-    }
-  } finally {
-    dispatchShift("keyup");
-  }
-  return closed;
 }
 
 export function getOpenTabInfo({
@@ -208,93 +124,82 @@ export function getOpenTabInfo({
   return { count: domTabs.length, activeTitle: "", source: domTabs.length ? "dom" : "none" };
 }
 
+const closing = new WeakSet();
+
 export async function forceCloseComfyTabs({
-  appObj,
-  doc = typeof document !== "undefined" ? document : null,
-  win = typeof window !== "undefined" ? window : null,
-  scope = "all_tabs",
-  forceDiscard = true,
+  appObj, doc, win = globalThis.window, scope = "all_tabs", forceDiscard = true,
+  isCurrent = () => true,
 } = {}) {
   const opts = normalizeTabOptions({ scope, forceDiscard });
-  let closedCount = 0;
-  let remainingCount = 0;
-  let blanked = false;
-  let usedMode = "none";
-
-  const managers = resolveWorkflowManagers({ appObj, doc });
-  for (const mgr of managers) {
-    if (typeof mgr?.closeWorkflow !== "function") continue;
-    const before = readOpenWorkflows(mgr);
-    if (!before.length) continue;
-
-    usedMode = "store";
-    const active = mgr?.activeWorkflow ?? mgr?.active ?? null;
-    const targets = selectTabsToClose(before, active, opts.scope);
-    const closedSet = [];
-
+  let closedCount = 0, targetCount = 0, remainingCount = 0;
+  let locked = null;
+  const result = (reason = "") => ({
+    closedCount, skippedCount: targetCount - closedCount, remainingCount,
+    mode: locked ? "store" : "none", reason,
+  });
+  const unavailable = "Use the workflow tab’s Close button.";
+  const changed = "Workflow changed. Check tabs and retry.";
+  try {
+    const mgr = resolveWorkflowManagers({ appObj, doc }).find(m => m.openWorkflows != null);
+    if (!mgr) return result(unavailable);
+    const read = () => readOpenWorkflows(mgr);
+    const current = () => mgr.activeWorkflow ?? mgr.active;
+    const active = current();
+    let expected = read();
+    remainingCount = expected.length;
+    const targets = selectTabsToClose(expected, active, opts.scope);
+    targetCount = targets.length;
+    if (!active || !expected.includes(active) || closing.has(mgr)) return result(unavailable);
+    // Pin both reference and path. A rename can mutate the same object in place.
+    const keys = new Map(expected.map(w => [w, [w.key, w.path]]));
+    const matches = (tabs, list) => tabs.length === list.length && list.every(w =>
+      tabs.includes(w) && keys.get(w)?.[0] === w.key && keys.get(w)?.[1] === w.path);
+    const stable = () => isCurrent() && current() === active && matches(read(), expected);
+    if (keys.size !== expected.length ||
+        expected.some(w => expected.some(other => other !== w && sameWorkflow(w, other)))) {
+      return result(unavailable);
+    }
+    closing.add(mgr);
+    locked = mgr;
+    const command = appObj?.extensionManager?.command;
     for (const wf of targets) {
-      prepareForceDiscard(wf, mgr, opts.forceDiscard, doc);
-      try {
-        await mgr.closeWorkflow(wf, { warnIfUnsaved: !opts.forceDiscard });
-        closedSet.push(wf);
-      } catch {
-        // Continue closing remaining tabs even if one handler rejects.
-      }
-    }
-
-    let after = readOpenWorkflows(mgr);
-    const survivors = closedSet.filter((wf) => after.some((open) => sameWorkflow(open, wf)));
-    closedCount = Math.max(0, targets.length - survivors.length);
-
-    // When all_tabs removes every workflow (leaving openWorkflows empty) or when the active
-    // final tab could not be closed directly, reset cleanly onto one blank workflow canvas.
-    const needsBlank =
-      opts.scope === "all_tabs" &&
-      opts.forceDiscard &&
-      (after.length === 0 || (after.length <= 1 && survivors.length > 0 && sameWorkflow(after[0], active)));
-    if (needsBlank) {
-      try {
-        if (typeof appObj?.extensionManager?.command?.execute === "function") {
-          await appObj.extensionManager.command.execute("Comfy.NewBlankWorkflow");
-          blanked = true;
-        } else if (typeof appObj?.graph?.clear === "function") {
-          appObj.graph.clear();
-          appObj?.canvas?.setDirty?.(true, true);
-          blanked = true;
+      if (!stable()) return result(changed);
+      if (wf === active && !opts.forceDiscard) {
+        // Only the native command goes through the host's save/discard/cancel service.
+        if (!command?.execute) return result(unavailable);
+        await command.execute("Workspace.CloseWorkflow");
+      } else {
+        if (!mgr.closeWorkflow) return result(unavailable);
+        if (wf === active) {
+          // The store alone can unload the visible graph. First open a verified replacement.
+          if (!command?.execute) return result(unavailable);
+          await command.execute("Comfy.NewBlankWorkflow");
+          const replacement = current();
+          const open = read();
+          if (!replacement || keys.has(replacement) || !open.includes(replacement) ||
+              !matches(open.filter(w => w !== replacement), expected)) return result(changed);
+        } else if (!opts.forceDiscard) {
+          // Workspace.CloseWorkflow can only target the active tab. Require an
+          // explicit native browser decision for each background tab instead.
+          if (typeof win?.confirm !== "function") return result(unavailable);
+          const name = wf.filename || wf.name || "this background workflow";
+          if (win.confirm(`Close ${name} and discard unsaved changes? Cancel to stop and save first.`) !== true) {
+            return result("Cancelled.");
+          }
+          if (!stable()) return result(changed);
         }
-      } catch {
-        if (typeof appObj?.graph?.clear === "function") {
-          appObj.graph.clear();
-          appObj?.canvas?.setDirty?.(true, true);
-          blanked = true;
-        }
+        if (await mgr.closeWorkflow(wf) === false) return result(unavailable);
       }
-      after = readOpenWorkflows(mgr);
+      const after = read();
+      remainingCount = after.length;
+      if (after.some(open => sameWorkflow(open, wf))) return result("Close cancelled or unavailable.");
+      closedCount++;
+      expected = expected.filter(open => open !== wf);
     }
-
-    remainingCount = after.length;
-    if (closedCount > 0 || blanked || opts.scope === "keep_active" && targets.length === 0) {
-      return { closedCount, remainingCount, blanked, mode: usedMode };
-    }
+    return result();
+  } catch {
+    return result(unavailable);
+  } finally {
+    if (locked) closing.delete(locked);
   }
-
-  // DOM tab-strip fallback when store API is missing closeWorkflow or yielded no closures.
-  const domClosed = closeViaDomTabs({ doc, win, scope: opts.scope, forceDiscard: opts.forceDiscard });
-  if (domClosed > 0) {
-    return {
-      closedCount: domClosed,
-      remainingCount: Math.max(0, queryDomTabs(doc).length),
-      blanked: false,
-      mode: "dom",
-    };
-  }
-
-  if (opts.scope === "all_tabs" && opts.forceDiscard && typeof appObj?.graph?.clear === "function") {
-    appObj.graph.clear();
-    appObj?.canvas?.setDirty?.(true, true);
-    blanked = true;
-    usedMode = "clear";
-  }
-
-  return { closedCount, remainingCount, blanked, mode: usedMode };
 }

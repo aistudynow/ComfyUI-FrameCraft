@@ -6,6 +6,7 @@ import { api } from "../../../scripts/api.js";
 import { app } from "../../../scripts/app.js";
 import { chainCallback, keepDomWidgetWidthAuto } from "../shared/index.mjs";
 import { holdNodeMinWidth, pinVuePanelHeight } from "../shared/panel_layout.mjs";
+import { observeRun } from "../shared/run_events.mjs";
 import { FONT_MONO } from "../shared/theme.mjs";
 import {
   cachedGlowLayer,
@@ -81,11 +82,14 @@ function begin(state) {
 }
 
 function listen(state) {
-  const { signal } = state.abort;
-  api.addEventListener("execution_start", () => begin(state), { signal });
-  api.addEventListener("execution_success", () => finish(state, "done"), { signal });
-  api.addEventListener("execution_error", () => finish(state, "error"), { signal });
-  api.addEventListener("execution_interrupted", () => finish(state, "interrupted"), { signal });
+  observeRun(api, state.node, state.abort.signal, label => {
+    state.notice = "";
+    if (label === "Running") return begin(state);
+    if (label === "Finished") return finish(state, "done");
+    state.notice = label;
+    if (state.timer.running) finish(state, label === "Failed" ? "error" : "interrupted");
+    else state.render();
+  });
 }
 
 function suppressBadges(node) {
@@ -280,7 +284,14 @@ function installCanvasReadout(node) {
   chainCallback(node, "onDrawForeground", function (ctx) {
     if (this.flags?.collapsed) return;
     if (keepAspect(this)) this.setDirtyCanvas?.(true, false);
-    drawReadout(this, ctx, state);
+    if (state.notice) {
+      ctx.save();
+      ctx.font = `600 ${Math.max(10, Math.min(16, this.size[0] / 13))}px ${FONT_MONO}`;
+      ctx.textAlign = "center";
+      ctx.fillStyle = AMBER;
+      ctx.fillText(state.notice, this.size[0] / 2, this.size[1] * 0.6, this.size[0] - 10);
+      ctx.restore();
+    } else drawReadout(this, ctx, state);
   });
   listen(state);
   return state;
@@ -335,7 +346,9 @@ function installDomReadout(node) {
   const unit = document.createElement("span");
   unit.className = "unit";
   digits.append(main, tenths, unit);
-  box.append(led, digits);
+  const notice = document.createElement("span");
+  notice.style.cssText = `color:${AMBER};font:600 11px ${FONT_MONO};text-align:center`;
+  box.append(led, digits, notice);
   root.append(box);
 
   const dom = node.addDOMWidget(WIDGET_NAME, "fc_run_timer", root, {
@@ -372,6 +385,10 @@ function installDomReadout(node) {
     timer: createRunTimer(savedHistory(node)),
     render: () => {
       const view = readout(state);
+      notice.textContent = state.notice || "";
+      notice.hidden = !state.notice;
+      digits.style.display = state.notice ? "none" : "";
+      led.hidden = Boolean(state.notice);
       main.textContent = view.main;
       tenths.textContent = view.tenths;
       unit.textContent = view.unit;
@@ -400,6 +417,7 @@ app.registerExtension({
     });
     chainCallback(nodeType.prototype, "onConfigure", function () {
       queueMicrotask(() => {
+        if (!this.__fcRunTimer) return;
         const state = install(this);
         if (!state) return;
         if (!state.timer.running) state.timer = createRunTimer(savedHistory(this));
@@ -419,6 +437,8 @@ app.registerExtension({
         {
           content: "Reset Run Timer history",
           callback: () => {
+            stopTicking(state);
+            state.notice = "";
             state.timer = createRunTimer([]);
             saveHistory(this, []);
             state.render();

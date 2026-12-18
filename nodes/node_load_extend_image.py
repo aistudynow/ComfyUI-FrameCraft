@@ -9,6 +9,7 @@ from PIL import Image, ImageFilter
 from ._execution_helpers import ignore_extra_inputs
 from ._inpaint_helpers import build_transform_stitcher
 from ._media_helpers import list_input_images, load_image_frames, parse_color_rgb, resolve_input_path, stable_file_fingerprint
+from ._transform_engine import outer_axis
 from ._resize_helpers import resample_bhwc, snap_multiple
 
 EXTEND_FILL_MODES = ("mirror", "edge stretch", "average edge", "pillarbox blur", "color")
@@ -98,10 +99,8 @@ class FrameCraftLoadExtendImage:
 
         sw, sh = frames[0].size
         m = max(1, int(canvas_multiple))
-        cw = snap_multiple(sw + int(pad_left) + int(pad_right), m)
-        ch = snap_multiple(sh + int(pad_top) + int(pad_bottom), m)
-        pl = int(pad_left) + max(0, cw - (sw + int(pad_left) + int(pad_right))) // 2
-        pt = int(pad_top) + max(0, ch - (sh + int(pad_top) + int(pad_bottom))) // 2
+        cw, pl = outer_axis(sw, pad_left, pad_right, m)
+        ch, pt = outer_axis(sh, pad_top, pad_bottom, m)
         pr = max(0, cw - sw - pl)
         pb = max(0, ch - sh - pt)
 

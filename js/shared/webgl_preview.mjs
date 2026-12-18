@@ -94,12 +94,21 @@ export class WebGLPreviewRenderer {
     const gl = this.gl;
     const vs = this._compile(gl.VERTEX_SHADER, VERT_SRC);
     const fs = this._compile(gl.FRAGMENT_SHADER, FRAG_SRC);
-    if (!vs || !fs) return;
+    if (!vs || !fs) {
+      if (vs) gl.deleteShader(vs);
+      if (fs) gl.deleteShader(fs);
+      return;
+    }
     const prog = gl.createProgram();
     gl.attachShader(prog, vs);
     gl.attachShader(prog, fs);
     gl.linkProgram(prog);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return;
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      gl.deleteProgram(prog);
+      return;
+    }
 
     const buf = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
@@ -115,9 +124,20 @@ export class WebGLPreviewRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
 
+    this.buffer = buf;
     this.program = prog;
     this.texture = tex;
     this.ready = true;
+  }
+
+  dispose() {
+    if (!this.gl) return;
+    this.ready = false;
+    if (this.texture) this.gl.deleteTexture(this.texture);
+    if (this.buffer) this.gl.deleteBuffer(this.buffer);
+    if (this.program) this.gl.deleteProgram(this.program);
+    this.gl.getExtension("WEBGL_lose_context")?.loseContext();
+    this.gl = this.texture = this.buffer = this.program = null;
   }
 
   uploadImage(source) {

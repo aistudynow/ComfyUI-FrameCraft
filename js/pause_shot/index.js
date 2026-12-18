@@ -50,8 +50,11 @@ app.registerExtension({
       row.append(goBtn, stopBtn);
       root.append(stateEl, row);
 
-      let waiting = false;
+      const abort = new AbortController();
+      const { signal } = abort;
+      let waiting = false, generation = 0;
       const syncState = (isWait) => {
+        generation++;
         waiting = Boolean(isWait);
         stateEl.classList.toggle("waiting", waiting);
         stateEl.textContent = waiting ? "PAUSED — Frame camera then Resume" : "Idle — ready to frame";
@@ -61,20 +64,25 @@ app.registerExtension({
       syncState(false);
 
       const sendAnswer = async (action) => {
+        if (!waiting || signal.aborted || goBtn.disabled) return;
+        const ticket = generation;
+        goBtn.disabled = stopBtn.disabled = true;
         try {
           const resp = await api.fetchApi("/framecraft/pause_shot/answer", {
-            method: "POST",
+            method: "POST", signal,
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ node: String(this.id), action, shot: {} }),
           });
+          if (signal.aborted || ticket !== generation) return;
           if (!resp.ok) {
-            const err = await resp.json().catch(() => ({}));
-            showToast({ severity: "warn", detail: err.error || "Pause gate is not waiting." });
+            showToast({ severity: "warn", detail: "Pause gate is not waiting." });
             return;
           }
           syncState(false);
         } catch {
-          showToast({ severity: "error", detail: "Failed to contact ComfyUI pause endpoint." });
+          if (!signal.aborted && ticket === generation) showToast({ severity: "error", detail: "Failed to contact ComfyUI pause endpoint." });
+        } finally {
+          if (!signal.aborted && ticket === generation) goBtn.disabled = stopBtn.disabled = false;
         }
       };
 
@@ -83,10 +91,11 @@ app.registerExtension({
 
       api.addEventListener("framecraft-pause-shot", (ev) => {
         if (String(ev?.detail?.node) === String(this.id)) syncState(true);
-      });
+      }, { signal });
       api.addEventListener("framecraft-pause-shot-done", (ev) => {
         if (String(ev?.detail?.node) === String(this.id)) syncState(false);
-      });
+      }, { signal });
+      chainCallback(this, "onRemoved", () => abort.abort());
 
       const dom = this.addDOMWidget("fc_pause_shot", "fc_pause_shot", root, { serialize: false, hideOnZoom: false });
       keepDomWidgetWidthAuto(dom);

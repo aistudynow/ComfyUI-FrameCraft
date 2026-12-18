@@ -59,7 +59,9 @@ app.registerExtension({
       const grid = document.createElement("div");
       grid.className = "fc-fld-grid";
 
-      let listed = [];
+      let listed = [], request, disposed = false;
+      const selectedCount = picked => picked === null ? listed.length :
+        listed.reduce((n, item) => n + Number(picked.has(item.name)), 0);
       const readPicked = () => {
         const raw = String(getW("pictures")?.value || "").trim();
         if (!raw) return null;
@@ -76,11 +78,10 @@ app.registerExtension({
         const picked = readPicked();
         const src = String(getW("source")?.value || "input");
         const fld = String(getW("folder")?.value || "");
-        let countPicked = 0;
+        const countPicked = selectedCount(picked);
 
         for (const item of listed.slice(0, 120)) {
           const isPicked = picked === null || picked.has(item.name);
-          if (isPicked) countPicked += 1;
           const tile = document.createElement("div");
           tile.className = `fc-fld-tile${isPicked ? " picked" : ""}`;
           const img = document.createElement("img");
@@ -105,6 +106,13 @@ app.registerExtension({
       };
 
       const reload = async () => {
+        if (disposed) return;
+        request?.abort();
+        request = new AbortController();
+        const { signal } = request;
+        listed = [];
+        grid.replaceChildren();
+        stat.textContent = "Loading…";
         const qs = new URLSearchParams({
           source: String(getW("source")?.value || "input"),
           folder: String(getW("folder")?.value || ""),
@@ -112,13 +120,14 @@ app.registerExtension({
           sort: String(getW("sort")?.value || "name"),
         });
         try {
-          const r = await api.fetchApi(`/framecraft/folder/list?${qs.toString()}`);
-          if (!r.ok) return;
+          const r = await api.fetchApi(`/framecraft/folder/list?${qs.toString()}`, { signal });
+          if (!r.ok) throw Error();
           const d = await r.json();
+          if (signal.aborted) return;
           listed = Array.isArray(d.pictures) ? d.pictures : [];
           renderTiles();
         } catch {
-          // Ignore network glitches while editing folder path.
+          if (!signal.aborted) stat.textContent = "Unavailable · Reload";
         }
       };
 
@@ -143,15 +152,26 @@ app.registerExtension({
       fillNodeHeight(dom, { minWidth: 340, minHeight: 220, minNodeSize: [340, 220], exactMinWidth: true });
       ensureNodeMinHeight(this);
 
-      // Advance position cursor after queuing in 'one per run' mode.
-      api.addEventListener("promptQueued", () => {
-        if (getW("run")?.value !== "one per run" || !listed.length) return;
-        const posW = getW("position");
+      // Native per-widget callbacks only fire for nodes in the queued graph.
+      const posW = getW("position");
+      if (posW) chainCallback(posW, "afterQueued", (options) => {
+        if (disposed || this.graph?.getNodeById?.(this.id) !== this || options?.isPartialExecution ||
+            this.mode === 2 || this.mode === 4 || getW("run")?.value !== "one per run") return;
+        const count = selectedCount(readPicked());
         const mode = getW("after_run")?.value || "next";
-        if (!posW || mode === "stay") return;
-        if (mode === "random") posW.value = 1 + Math.floor(Math.random() * listed.length);
-        else posW.value = (Number(posW.value || 1) % listed.length) + 1;
+        const pos = Math.max(1, Number(posW.value) || 1);
+        if (!count || mode === "stay") return;
+        if (mode === "random") posW.value = 1 + Math.floor(Math.random() * count);
+        else if (getW("at_the_end")?.value === "start over") posW.value = (pos % count) + 1;
+        else if (pos <= count) posW.value = pos + 1;
+        else return;
         posW.callback?.(posW.value);
+      });
+      chainCallback(this, "onRemoved", () => {
+        disposed = true;
+        request?.abort();
+        listed = [];
+        grid.replaceChildren();
       });
 
       chainCallback(this, "onExecuted", (out) => {

@@ -31,14 +31,20 @@ export function measureLayoutWidthPadding(node, widget) {
   return Number.isFinite(width) && width >= PROBE_WIDTH ? width - PROBE_WIDTH : null;
 }
 
-function whenLaidOut(panel, name, task) {
+function whenLaidOut(panel, name, task, signal) {
   if (!panel || typeof ResizeObserver !== "function") return;
   if (!panel[WATCHED]) {
     const tasks = new Map();
     panel[WATCHED] = tasks;
-    new ResizeObserver(() => {
+    const observer = new ResizeObserver(() => {
       for (const run of tasks.values()) run();
-    }).observe(panel);
+    });
+    observer.observe(panel);
+    signal?.addEventListener("abort", () => {
+      observer.disconnect();
+      tasks.clear();
+      delete panel[WATCHED];
+    }, { once: true });
   }
   panel[WATCHED].set(name, task);
 }
@@ -82,7 +88,7 @@ export function holdVuePanelMinHeight(panel, height) {
   return true;
 }
 
-export function holdNodeMinWidth(widget, minWidth) {
+export function holdNodeMinWidth(widget, minWidth, { signal } = {}) {
   const node = widget?.node;
   if (!node) return widget;
   if (!node[FLOORS]) {
@@ -94,8 +100,8 @@ export function holdNodeMinWidth(widget, minWidth) {
   whenLaidOut(panel, "width", () => {
     holdVueNodeMinWidth(panel, nodeWidthFloor(node));
     scheduleVueSlotSync(node, panel);
-  });
-  registerVueSlotSync(node, panel);
+  }, signal);
+  registerVueSlotSync(node, panel, signal);
   return widget;
 }
 
@@ -180,8 +186,9 @@ export function scheduleVueSlotSync(node, panel, { reset = false } = {}) {
     state = { syncing: false, attempts: 0, timer: null, bodyRo: null };
     node[SLOT_SYNC] = state;
   }
+  if (state.disposed) return;
   if (reset) state.attempts = 0;
-  if (state.syncing || state.timer) return;
+  if (state.syncing || state.timer !== null) return;
 
   state.timer = requestAnimationFrame(() => {
     state.timer = null;
@@ -198,13 +205,22 @@ export function scheduleVueSlotSync(node, panel, { reset = false } = {}) {
     const savedSize = Array.isArray(node.size) ? [...node.size] : null;
     host.style.width = `${curW + 1}px`;
 
-    requestAnimationFrame(() =>
-      requestAnimationFrame(() => {
-        host.style.width = prevStyleW;
+    // Only one frame in the correction sequence is outstanding at a time.
+    const next = fn => {
+      state.correctionFrame = requestAnimationFrame(() => {
+        state.correctionFrame = null;
+        if (!state.disposed) fn();
+      });
+    };
+    state.restore = () => { host.style.width = prevStyleW; };
+    next(() =>
+      next(() => {
+        state.restore();
+        state.restore = null;
         if (savedSize && typeof node.setSize === "function") node.setSize(savedSize);
         node.graph?.setDirtyCanvas?.(true, true);
-        requestAnimationFrame(() =>
-          requestAnimationFrame(() => {
+        next(() =>
+          next(() => {
             state.syncing = false;
             node.graph?.setDirtyCanvas?.(true, true);
             if (slotPosMismatch(node, host) && state.attempts < 4) {
@@ -235,14 +251,25 @@ function attachBodyObserver(node, panel, host, state) {
   };
 }
 
-export function registerVueSlotSync(node, panel) {
+export function registerVueSlotSync(node, panel, signal) {
   if (!node || !panel || typeof requestAnimationFrame !== "function") return;
   scheduleVueSlotSync(node, panel, { reset: true });
+  const timers = [];
   if (typeof setTimeout === "function") {
     for (const ms of [120, 420]) {
-      setTimeout(() => scheduleVueSlotSync(node, panel, { reset: true }), ms);
+      timers.push(setTimeout(() => scheduleVueSlotSync(node, panel, { reset: true }), ms));
     }
   }
+  signal?.addEventListener("abort", () => {
+    timers.forEach(clearTimeout);
+    const state = node[SLOT_SYNC];
+    state.disposed = true;
+    state.bodyRo?.disconnect();
+    if (state.timer !== null) cancelAnimationFrame(state.timer);
+    if (state.correctionFrame != null) cancelAnimationFrame(state.correctionFrame);
+    state.restore?.();
+    state.restore = null;
+  }, { once: true });
 }
 
 export function pinVuePanelHeight(widget) {

@@ -9,9 +9,9 @@ import { WebGLPreviewRenderer } from "../shared/webgl_preview.mjs";
 import { hideWidget } from "../shared/widget_visibility.mjs";
 
 const LIVE_MODES = {
-  FRAMECRAFT_FilmGrain: { mode: 1, title: "Live Grain (GPU)" },
-  FRAMECRAFT_DetailRestore: { mode: 2, title: "Live Detail (GPU)" },
-  FRAMECRAFT_ColorTransfer: { mode: 3, title: "Live Color (GPU)" },
+  FRAMECRAFT_FilmGrain: { mode: 1 },
+  FRAMECRAFT_DetailRestore: { mode: 2 },
+  FRAMECRAFT_ColorTransfer: { mode: 3 },
 };
 
 const PREVIEW_NODES = new Set([
@@ -33,9 +33,9 @@ function ensureCss() {
   s.id = CSS_ID;
   s.textContent = `
 .fc-preview-panel{box-sizing:border-box;display:flex;flex-direction:column;gap:5px;width:100%;height:100%;padding:2px 8px 8px;overflow:hidden;font:11.5px ${FONT_UI};color:${T.inkSoft}}
-.fc-preview-bar{flex:none;display:flex;align-items:center;justify-content:space-between;gap:6px;height:24px}
+.fc-preview-bar{flex:none;display:flex;align-items:center;justify-content:space-between;gap:6px;min-height:24px;flex-wrap:wrap}
 .fc-preview-tag{padding:2px 8px;border-radius:999px;background:${T.brandSoft};color:${T.brandInk};font:600 10px/16px ${FONT_UI}}
-.fc-preview-actions{display:flex;align-items:center;gap:6px}
+.fc-preview-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
 .fc-preview-toggle{height:22px;padding:0 9px;border:1px solid transparent;border-radius:${RADIUS_XS}px;background:${T.fill};color:${T.label};font:600 10px ${FONT_UI};cursor:pointer}
 .fc-preview-toggle:hover{background:${T.fillHover};color:${T.inkHover}}
 .fc-preview-toggle.on{background:${T.brand};color:${T.onBrand}}
@@ -69,16 +69,25 @@ app.registerExtension({
       const liveInfo = LIVE_MODES[typeName];
       const tag = document.createElement("span");
       tag.className = "fc-preview-tag";
-      tag.textContent = liveInfo ? liveInfo.title : "Preview";
+      tag.textContent = "Last result";
+      tag.setAttribute("role", "status");
       const actions = document.createElement("div");
       actions.className = "fc-preview-actions";
 
-      let splitPos = 0.0;
+      let splitPos = 0.0, estimate = false;
+      const estimateBtn = document.createElement("button");
+      estimateBtn.type = "button";
+      estimateBtn.textContent = "Live estimate";
+      estimateBtn.title = "Approximation based on the last result. Run to see the actual output.";
+      estimateBtn.className = "fc-preview-toggle";
+      estimateBtn.setAttribute("aria-pressed", "false");
+      estimateBtn.disabled = true;
+      if (liveInfo) actions.append(estimateBtn);
       const splitBtn = document.createElement("button");
       splitBtn.type = "button";
       splitBtn.className = "fc-preview-toggle";
       splitBtn.textContent = "Split A/B";
-      splitBtn.style.display = liveInfo ? "" : "none";
+      splitBtn.style.display = "none";
 
       const prevBtn = document.createElement("button");
       prevBtn.type = "button";
@@ -93,7 +102,7 @@ app.registerExtension({
       const hint = document.createElement("div");
       hint.className = "fc-preview-hint";
       hint.textContent = "Run once to inspect the output here.";
-      const img = document.createElement("img");
+      let img = document.createElement("img");
       img.style.display = "none";
       const canvas = document.createElement("canvas");
       canvas.style.display = "none";
@@ -102,15 +111,24 @@ app.registerExtension({
       stage.append(hint, img, canvas, wipe);
       root.append(bar, stage);
 
-      const glRenderer = liveInfo ? new WebGLPreviewRenderer(canvas) : null;
-      let loadedSource = null;
-
+      let glRenderer, uploaded, loadedSource, pending;
+      let disposed = false, frame = 0;
       const drawShader = () => {
-        if (!liveInfo || !loadedSource || !glRenderer?.ready) return;
+        if (disposed || frame || !estimate || !loadedSource || stage.style.display === "none") return;
+        frame = requestAnimationFrame(() => {
+          frame = 0;
+          if (estimate && stage.style.display !== "none") renderEstimate();
+        });
+      };
+      const renderEstimate = () => {
+        if (!glRenderer?.ready || !loadedSource) return;
         const vals = Object.fromEntries((this.widgets ?? []).map((w) => [w.name, w.value]));
-        canvas.width = loadedSource.naturalWidth || 512;
-        canvas.height = loadedSource.naturalHeight || 512;
-        glRenderer.uploadImage(loadedSource);
+        if (uploaded !== loadedSource) {
+          if (canvas.width !== loadedSource.naturalWidth) canvas.width = loadedSource.naturalWidth;
+          if (canvas.height !== loadedSource.naturalHeight) canvas.height = loadedSource.naturalHeight;
+          glRenderer.uploadImage(loadedSource);
+          uploaded = loadedSource;
+        }
         glRenderer.render({
           mode: liveInfo.mode,
           amount: Number(vals.amount ?? vals.strength ?? 0.5),
@@ -124,10 +142,31 @@ app.registerExtension({
         img.style.display = "none";
       };
 
+      const setEstimate = (enabled) => {
+        if (disposed) return;
+        if (enabled) glRenderer ??= new WebGLPreviewRenderer(canvas);
+        estimate = Boolean(enabled && glRenderer?.ready);
+        tag.textContent = estimate ? "Live estimate" : "Last result";
+        estimateBtn.textContent = estimate ? "Show result" : "Live estimate";
+        estimateBtn.title = estimate ? "Return to the last result" : "Approximation based on the last result. Run to see the actual output.";
+        estimateBtn.setAttribute("aria-pressed", String(estimate));
+        estimateBtn.classList.toggle("on", estimate);
+        splitBtn.style.display = estimate ? "" : "none";
+        wipe.style.display = estimate && splitPos ? "block" : "none";
+        if (estimate) drawShader();
+        else {
+          canvas.style.display = "none";
+          img.style.display = loadedSource ? "block" : "none";
+          if (enabled) tag.textContent = "Estimate unavailable";
+        }
+      };
+      estimateBtn.onclick = () => setEstimate(!estimate);
       const syncSwitch = () => {
         const on = previewWidget ? previewWidget.value !== false : true;
         prevBtn.classList.toggle("on", on);
         stage.style.display = on ? "flex" : "none";
+        prevBtn.setAttribute("aria-pressed", String(on));
+        if (on) drawShader();
       };
       prevBtn.addEventListener("click", () => {
         if (!previewWidget) return;
@@ -160,23 +199,46 @@ app.registerExtension({
       ensureNodeMinHeight(this);
       syncSwitch();
 
-      chainCallback(this, "onWidgetChanged", () => drawShader());
+      function cancelLoad() {
+        if (!pending) return;
+        pending.onload = pending.onerror = null;
+        pending.removeAttribute("src");
+        pending = null;
+      }
+      chainCallback(this, "onConfigure", syncSwitch);
+      chainCallback(this, "onRemoved", () => {
+        disposed = true;
+        cancelAnimationFrame(frame);
+        cancelLoad();
+        img.removeAttribute("src");
+        loadedSource = uploaded = null;
+        glRenderer?.dispose();
+      });
+      chainCallback(this, "onWidgetChanged", drawShader);
       chainCallback(this, "onExecuted", function (output) {
         const entry = output?.images?.[0];
+        if (disposed) return;
+        cancelLoad();
         if (!entry?.filename) return;
         const url = api.apiURL(`/view?filename=${encodeURIComponent(entry.filename)}&type=${encodeURIComponent(entry.type || "temp")}&subfolder=${encodeURIComponent(entry.subfolder || "")}&t=${Date.now()}`);
-        const probe = new Image();
+        const probe = pending = new Image();
         probe.crossOrigin = "anonymous";
         probe.onload = () => {
+          if (disposed || pending !== probe) return;
+          probe.onload = probe.onerror = null;
+          pending = null;
+          uploaded = null;
           loadedSource = probe;
           hint.style.display = "none";
-          if (liveInfo && glRenderer?.ready) {
-            drawShader();
-          } else {
-            img.src = url;
-            img.style.display = "block";
-            canvas.style.display = "none";
-          }
+          img.replaceWith(probe);
+          img = probe;
+          estimateBtn.disabled = false;
+          setEstimate(false);
+        };
+        probe.onerror = () => {
+          if (disposed || pending !== probe) return;
+          cancelLoad();
+          tag.textContent = "Preview failed";
         };
         probe.src = url;
         scheduleVueSlotSync(this, root, { reset: true });

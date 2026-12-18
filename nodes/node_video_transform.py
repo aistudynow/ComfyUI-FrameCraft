@@ -85,10 +85,12 @@ def _register_video_stage_route() -> None:
             fidx = int(float(q.get("frame_index", "0") or 0))
             ftime = float(q.get("frame_time", "0") or 0.0)
             pil = await asyncio.to_thread(_decode_single_frame_pil, path, seek, fidx, ftime)
+            width, height = pil.size
             pil.thumbnail((1280, 1280))
             buf = BytesIO()
             pil.convert("RGB").save(buf, format="JPEG", quality=86)
-            return web.Response(body=buf.getvalue(), content_type="image/jpeg")
+            return web.Response(body=buf.getvalue(), content_type="image/jpeg",
+                                headers={"X-Frame-Width": str(width), "X-Frame-Height": str(height)})
         except Exception as exc:
             return web.json_response({"error": safe_route_error(exc, "Cannot read video frame.")}, status=400)
 
@@ -228,13 +230,11 @@ class FrameCraftVideoTransformClip:
         import numpy as np
 
         path = _resolve_video_source(source_mode, video, local_path)
-        frames_t, audio, count, fps, _, _, _ = await asyncio.to_thread(
-            decode_video_range, path, float(start_seconds), float(end_seconds), 0, 0, int(every_nth), int(max_frames), False
+        frames_t, audio, _, fps, _, _, _ = await asyncio.to_thread(
+            decode_video_range, path, float(start_seconds), float(end_seconds), 0, 0,
+            int(every_nth), int(max_frames), False,
+            keep_count=lambda n: snap_frame_count(n, str(frame_snap)),
         )
-        snapped = snap_frame_count(count, str(frame_snap))
-        if snapped < count:
-            frames_t = frames_t[:snapped]
-            count = snapped
 
         arr = np.round(np.clip(frames_t[..., :3].numpy(), 0.0, 1.0) * 255.0).astype(np.uint8)
         pils = [Image.fromarray(arr[i], mode="RGB") for i in range(arr.shape[0])]

@@ -35,20 +35,42 @@ def build_transform_stitcher(canvas, mask, geometry: dict, stitch_blend: int = 3
     b, h, w, _ = canvas.shape
     blend = max(0, int(stitch_blend))
     grow = int(stitch_grow)
-    m_np = mask[0].detach().float().cpu().numpy() if hasattr(mask, "detach") else np.asarray(mask[0], dtype=np.float32)
-    if grow != 0:
-        m_np = _dilate_erode_mask(m_np, grow)
-    if blend > 0:
-        m_np = _blur_mask(m_np, blend * 0.4)
     import torch
-    blend_tensor = torch.from_numpy(np.clip(m_np, 0.0, 1.0)).unsqueeze(0).expand(b, h, w).clone()
+    from ._execution_helpers import raise_if_interrupted
+
+    masks = torch.as_tensor(mask).detach().float().cpu()
+    if masks.ndim != 3 or masks.shape[0] not in (1, b) or masks.shape[1:] != (h, w):
+        raise ValueError("Expected one matching mask or one mask per frame.")
+    if not grow and not blend:
+        blend_tensor = masks.expand(b, h, w).clamp(0, 1)
+    else:
+        blend_tensor = torch.empty((b, h, w), dtype=torch.float32)
+        previous = None
+        for i, frame in enumerate(masks):
+            raise_if_interrupted()
+            if previous is not None and torch.equal(previous, frame):
+                blend_tensor[i].copy_(blend_tensor[i - 1])
+                continue
+            grown = _dilate_erode_mask(frame.numpy(), grow)
+            blend_tensor[i].copy_(torch.from_numpy(np.clip(_blur_mask(grown, blend * 0.4), 0, 1)))
+            previous = frame
+        if len(masks) == 1 and b > 1:
+            blend_tensor[1:].copy_(blend_tensor[0])
+
+    # The stage describes pre-resize coordinates. Downstream consumers use the final canvas.
+    gw, gh = geometry.get("canvas_w", w), geometry.get("canvas_h", h)
+    x0, y0, x1, y1 = geometry.get("source_bbox", (0, 0, gw, gh))
+    left = min(w - 1, max(0, round(x0 * w / gw)))
+    top = min(h - 1, max(0, round(y0 * h / gh)))
+    right = min(w, max(left + 1, round(x1 * w / gw)))
+    bottom = min(h, max(top + 1, round(y1 * h / gh)))
     return {
         "kind": "framecraft_stitcher",
         "version": 1,
         "source": source,
         "canvas": canvas.detach().cpu().clone(),
         "crop_rect": (0, 0, w, h),
-        "source_bbox": geometry.get("source_bbox", (0, 0, w, h)),
+        "source_bbox": (left, top, right, bottom),
         "blend_mask": blend_tensor,
         "full_size": (w, h),
     }

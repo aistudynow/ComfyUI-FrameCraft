@@ -2,6 +2,7 @@
 
 import { api } from "../../../scripts/api.js";
 import { app } from "../../../scripts/app.js";
+import { AUDIO_COMPANION, createAudioCompanion, prepareAudioUpload } from "../shared/audio_upload.mjs";
 import { chainCallback, keepDomWidgetWidthAuto, notifyChange } from "../shared/index.mjs";
 import { ensureNodeMinHeight, fillNodeHeight } from "../shared/panel_layout.mjs";
 import { makeScrubInput } from "../shared/scrub_input.mjs";
@@ -33,10 +34,20 @@ function ensureCss() {
 
 app.registerExtension({
   name: "FrameCraft.AudioDeck",
+  getCustomWidgets() {
+    return { [AUDIO_COMPANION]: createAudioCompanion };
+  },
   beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData?.name !== "FRAMECRAFT_LoadAudio") return;
+    prepareAudioUpload(nodeData.input?.required, app.widgets);
     chainCallback(nodeType.prototype, "onNodeCreated", function () {
       ensureCss();
+      // The upload handler needs the native element, but the deck owns playback.
+      const audioUI = this.widgets?.find(w => w.name === "audioUI");
+      if (audioUI?.element) {
+        audioUI.element.preload = "none";
+        hideWidget(audioUI);
+      }
       for (const n of ["start_seconds", "end_seconds", "max_seconds", "clean_up"]) {
         hideWidget(this.widgets?.find((w) => w.name === n));
       }
@@ -67,6 +78,15 @@ app.registerExtension({
 
       let peaks = [];
       let totalDur = 0;
+      let disposed = false;
+      let peaksRequest;
+
+      // Respect duration caps in existing workflows without changing their trim values.
+      const trimEnd = (start, duration) => {
+        const end = Number(getW("end_seconds")?.value);
+        const cap = Number(getW("max_seconds")?.value);
+        return Math.min(duration, end > 0 ? end : Infinity, cap > 0 ? start + cap : Infinity);
+      };
 
       const wrapCol = (lblTxt, el) => {
         const d = document.createElement("div");
@@ -113,8 +133,7 @@ app.registerExtension({
         ctx.clearRect(0, 0, w, h);
 
         const st = Number(getW("start_seconds")?.value || 0);
-        const enRaw = Number(getW("end_seconds")?.value || 0);
-        const en = enRaw > 0 ? enRaw : (totalDur || 1);
+        const en = trimEnd(st, totalDur || Number(getW("end_seconds")?.value) || st + 1);
         const dur = totalDur || Math.max(en, st + 1);
         const x0 = Math.max(0, Math.min(w, (st / Math.max(0.01, dur)) * w));
         const x1 = Math.max(x0 + 2, Math.min(w, (en / Math.max(0.01, dur)) * w));
@@ -143,7 +162,7 @@ app.registerExtension({
         const rect = canvas.getBoundingClientRect();
         const t = Math.max(0, Math.min(totalDur, ((e.clientX - rect.left) / rect.width) * totalDur));
         const st = Number(getW("start_seconds")?.value || 0);
-        const en = Number(getW("end_seconds")?.value || 0) || totalDur;
+        const en = trimEnd(st, totalDur);
         dragMode = Math.abs(t - st) <= Math.abs(t - en) ? "start" : "end";
         canvas.setPointerCapture?.(e.pointerId);
       };
@@ -171,22 +190,45 @@ app.registerExtension({
       let stopTimer = null;
       const stopAudio = () => {
         if (stopTimer) { clearTimeout(stopTimer); stopTimer = null; }
-        if (player) { player.pause(); player = null; }
+        if (player) {
+          player.onloadedmetadata = player.onended = player.onerror = null;
+          player.pause();
+          player.removeAttribute("src");
+          player.load();
+          player = null;
+        }
         playBtn.classList.remove("on");
         playBtn.textContent = "Play Trim";
       };
       playBtn.onclick = () => {
         if (player) { stopAudio(); return; }
         const file = getW("audio")?.value;
-        if (!file) return;
+        if (disposed || !file) return;
         const a = new Audio(api.apiURL(`/view?filename=${encodeURIComponent(file)}&type=input`));
         const st = Number(getW("start_seconds")?.value || 0);
-        const en = Number(getW("end_seconds")?.value || 0);
-        a.onloadedmetadata = () => {
-          a.currentTime = Math.min(st, Math.max(0, a.duration - 0.05));
-          a.play().catch(() => {});
-          if (en > st) {
-            stopTimer = setTimeout(stopAudio, Math.round((en - st) * 1000));
+        const failed = () => {
+          if (player !== a) return;
+          stopAudio();
+          meta.textContent = "Playback unavailable";
+        };
+        a.onerror = failed;
+        a.onloadedmetadata = async () => {
+          if (player !== a) return;
+          const end = trimEnd(st, a.duration);
+          if (end <= st) {
+            stopAudio();
+            meta.textContent = "Check trim range";
+            return;
+          }
+          a.currentTime = st;
+          try {
+            await a.play();
+          } catch {
+            failed();
+            return;
+          }
+          if (player === a && end < a.duration) {
+            stopTimer = setTimeout(stopAudio, Math.max(0, end - a.currentTime) * 1000);
           }
         };
         a.onended = stopAudio;
@@ -196,18 +238,27 @@ app.registerExtension({
       };
 
       const fetchPeaks = async () => {
+        if (disposed) return;
+        peaksRequest?.abort();
+        peaks = [];
+        totalDur = 0;
+        draw();
         const file = getW("audio")?.value;
+        meta.textContent = file ? "Loading waveform…" : "Select audio above";
         if (!file) return;
+        peaksRequest = new AbortController();
+        const { signal } = peaksRequest;
         try {
-          const resp = await api.fetchApi(`/framecraft/audio/peaks?audio=${encodeURIComponent(file)}&bins=140`);
-          if (!resp.ok) return;
+          const resp = await api.fetchApi(`/framecraft/audio/peaks?audio=${encodeURIComponent(file)}&bins=140`, { signal });
+          if (!resp.ok) throw new Error();
           const d = await resp.json();
+          if (signal.aborted) return;
           peaks = Array.isArray(d.peaks) ? d.peaks : [];
           totalDur = Number(d.duration || 0);
           meta.textContent = `${totalDur.toFixed(2)}s · ${Math.round((d.sample_rate || 44100) / 1000)} kHz`;
           draw();
         } catch {
-          // Offline/unreadable file keeps empty wave.
+          if (!signal.aborted) meta.textContent = "Waveform unavailable";
         }
       };
 
@@ -236,11 +287,17 @@ app.registerExtension({
       dom.serialize = false;
       fillNodeHeight(dom, { minWidth: 330, minHeight: 165, minNodeSize: [330, 165], exactMinWidth: true });
       ensureNodeMinHeight(this);
-      new ResizeObserver(() => draw()).observe(waveBox);
-      chainCallback(this, "onRemoved", stopAudio);
-      chainCallback(this, "onConfigure", () => { sync(); fetchPeaks(); });
+      const observer = new ResizeObserver(draw);
+      observer.observe(waveBox);
+      chainCallback(this, "onRemoved", () => {
+        disposed = true;
+        observer.disconnect();
+        peaksRequest?.abort();
+        stopAudio();
+      });
+      chainCallback(this, "onConfigure", () => { stopAudio(); sync(); fetchPeaks(); });
       sync();
-      fetchPeaks();
+      queueMicrotask(() => { if (!peaksRequest) fetchPeaks(); });
     });
   },
 });

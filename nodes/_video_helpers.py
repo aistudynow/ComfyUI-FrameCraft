@@ -26,6 +26,54 @@ NON_BROWSER_FORMATS = frozenset({"mkv ffv1", "mov prores", "mp4 h265", "mp4 h265
 _ENCODE_LOCK = threading.Lock()
 
 
+def _decode_video_audio(container, stream, start: float, duration: float, *, rewind=True):
+    """Read available samples in [first retained frame, last frame end)."""
+    import av
+    import torch
+
+    # Decode with a short preroll for codec delay and frames crossing the left boundary.
+    if rewind:
+        container.seek(max(0, int((start - 1.0) * av.time_base)), backward=True)
+    rate = int(stream.rate or 44100)
+    first = round(start * rate)
+    end = first + round(duration * rate)
+    chunks = []
+    cursor = None
+    for index, frame in enumerate(container.decode(stream)):
+        if index % 8 == 0:
+            raise_if_interrupted()
+        # Coarse container clocks (e.g. milliseconds in Matroska) round adjacent
+        # timestamps independently. Keep contiguous audio on its exact sample clock.
+        stamp = round(frame.time * rate) if frame.time is not None else None
+        tick = max(1, round(float(frame.time_base or 0) * rate))
+        if cursor is None:
+            cursor = stamp if stamp is not None else 0
+        elif stamp is not None and abs(stamp - cursor) > tick:
+            cursor = stamp
+        if cursor >= end:
+            break
+        lo, hi = max(0, first - cursor), min(frame.samples, end - cursor)
+        if lo < hi:
+            data = frame.to_ndarray()
+            if not frame.format.is_planar:
+                data = data.reshape(-1, len(frame.layout.channels)).T
+            chunks.append(data[:, lo:hi])
+        cursor += frame.samples
+        if cursor >= end:
+            break
+    if not chunks:
+        return None
+    samples = np.concatenate(chunks, axis=-1)
+    dtype = samples.dtype
+    samples = samples.astype(np.float32, copy=False)
+    if np.issubdtype(dtype, np.integer):
+        scale = 1 << (np.iinfo(dtype).bits - 1)
+        if np.issubdtype(dtype, np.unsignedinteger):
+            samples -= scale
+        samples /= scale
+    return {"waveform": torch.from_numpy(samples).unsqueeze(0), "sample_rate": rate}
+
+
 def decode_video_range(
     path: Path,
     start_seconds: float = 0.0,
@@ -35,6 +83,7 @@ def decode_video_range(
     every_nth: int = 1,
     max_frames: int = 0,
     single_frame: bool = False,
+    *, keep_count=None,
 ):
     import av
     import torch
@@ -74,6 +123,7 @@ def decode_video_range(
             target_pts = int(start_seconds / float(vstream.time_base))
             container.seek(target_pts, stream=vstream, any_frame=False, backward=True)
 
+        first_time = float(start_seconds)
         kept_idx = 0
         for frame in container.decode(vstream):
             raise_if_interrupted()
@@ -83,6 +133,8 @@ def decode_video_range(
             if end_seconds > 0.0 and t_sec > end_seconds + 1e-3:
                 break
             if kept_idx % step == 0:
+                if not frames_np:
+                    first_time = t_sec
                 if width != frame.width or height != frame.height:
                     frame = frame.reformat(width=width, height=height, format="rgb24")
                 else:
@@ -92,31 +144,21 @@ def decode_video_range(
                     break
             kept_idx += 1
 
-        if container.streams.audio:
-            astream = container.streams.audio[0]
+        if frames_np and keep_count is not None:
+            del frames_np[keep_count(len(frames_np)):]
+        if frames_np and container.streams.audio:
             try:
-                container.seek(0)
-                chunks = []
-                rate = int(astream.rate or 44100)
-                for aframe in container.decode(astream):
-                    t_sec = float(aframe.time) if aframe.time is not None else 0.0
-                    if t_sec < start_seconds:
-                        continue
-                    if end_seconds > 0.0 and t_sec > end_seconds:
-                        break
-                    arr = aframe.to_ndarray().astype(np.float32)
-                    if arr.ndim == 1:
-                        arr = arr[None, :]
-                    if arr.shape[0] > 2:
-                        arr = arr.T
-                    chunks.append(arr)
-                if chunks:
-                    cat = np.concatenate(chunks, axis=-1)
-                    max_abs = float(np.max(np.abs(cat)))
-                    if max_abs > 1.0:
-                        cat = cat / 32768.0
-                    audio_out = {"waveform": torch.from_numpy(cat).unsqueeze(0), "sample_rate": rate}
-            except Exception:
+                stream = container.streams.audio[0]
+                duration = len(frames_np) * step / fps
+                # Seeking to zero may skip compressed packets before the first video keyframe.
+                if first_time < 1.0 and not stream.codec_context.name.startswith("pcm_"):
+                    with av.open(str(path)) as sound:
+                        audio_out = _decode_video_audio(
+                            sound, sound.streams.audio[0], first_time, duration, rewind=False)
+                else:
+                    audio_out = _decode_video_audio(container, stream, first_time, duration)
+            except av.error.FFmpegError:
+                # A corrupt soundtrack should not hide a usable video or swallow cancellation.
                 audio_out = None
 
     if not frames_np:

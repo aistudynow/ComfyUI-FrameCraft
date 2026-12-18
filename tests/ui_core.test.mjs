@@ -204,129 +204,74 @@ test("card math calculates visible rows, heights, sockets, and segment pill fit"
   assert.equal(nodeHeightAfterCardChange({ floor: 200, current: 250, change: 30, byHand: true }), 280);
 });
 
-test("tab closer orders active tab last, honors warnIfUnsaved=false, and handles DOM fallback", async () => {
-  const wf1 = { key: "a.json", filename: "a.json" };
-  const wf2 = { key: "b.json", filename: "b.json" };
-  const wf3 = { key: "c.json", filename: "c.json" };
-  assert.deepEqual(selectTabsToClose([wf1, wf2, wf3], wf2, "all_tabs"), [wf1, wf3, wf2]);
-  assert.deepEqual(selectTabsToClose([wf1, wf2, wf3], wf2, "keep_active"), [wf1, wf3]);
-
-  const closedCalls = [];
-  const draftsRemoved = [];
+test("tab closer verifies targets, leaves draft cleanup to the host and counts only removals", async () => {
+  const [a,b,c] = ["a","b","c"].map(key => ({ key, isModified: true }));
+  assert.deepEqual(selectTabsToClose([a,b,c], b), [a,c,b]);
+  assert.deepEqual(selectTabsToClose([a,b,c], b, "keep_active"), [a,c]);
+  let cleared = 0;
   const mgr = {
-    openWorkflows: [wf1, wf2, wf3],
-    activeWorkflow: wf2,
-    removeDraft(wf) { draftsRemoved.push(wf.key); },
-    async closeWorkflow(wf, opts) {
-      closedCalls.push([wf.key, opts]);
-      this.openWorkflows = this.openWorkflows.filter((item) => item !== wf);
-    },
-  };
-  const info = getOpenTabInfo({ appObj: { extensionManager: { workflow: mgr } } });
-  assert.equal(info.count, 3);
-
-  const resOther = await forceCloseComfyTabs({
-    appObj: { extensionManager: { workflow: mgr } },
-    doc: null,
-    win: null,
-    scope: "keep_active",
-    forceDiscard: true,
-  });
-  assert.equal(resOther.closedCount, 2);
-  assert.equal(resOther.remainingCount, 1);
-  assert.deepEqual(mgr.openWorkflows, [wf2]);
-  assert.deepEqual(closedCalls, [["a.json", { warnIfUnsaved: false }], ["c.json", { warnIfUnsaved: false }]]);
-  assert.deepEqual(draftsRemoved, ["a.json", "c.json"]);
-
-  // Now force-close all tabs on a store that refuses to drop the final active tab -> blanks cleanly.
-  let cleared = false;
-  const stubbornMgr = {
-    openWorkflows: [wf2],
-    activeWorkflow: wf2,
-    async closeWorkflow() { /* refuses to close last workflow */ },
-  };
-  const resAll = await forceCloseComfyTabs({
-    appObj: {
-      extensionManager: { workflow: stubbornMgr },
-      graph: { clear() { cleared = true; } },
-    },
-    doc: null,
-    win: null,
-    scope: "all_tabs",
-    forceDiscard: true,
-  });
-  assert.equal(resAll.blanked, true);
-  assert.equal(cleared, true);
-
-  // Verify DOM tab strip fallback clicks only close buttons inside workflow tabs.
-  let domClicks = 0;
-  const fakeDoc = {
-    querySelectorAll(sel) {
-      if (sel.includes(".workflow-tabs")) {
-        return [{
-          querySelectorAll() {
-            return [
-              { getAttribute: () => "false", querySelector: () => ({ click() { domClicks += 1; } }) },
-              { getAttribute: () => "true", querySelector: () => ({ click() { domClicks += 1; } }) },
-            ];
-          },
-        }];
-      }
-      return [];
-    },
-  };
-  const domRes = await forceCloseComfyTabs({ appObj: {}, doc: fakeDoc, win: null, scope: "all_tabs", forceDiscard: true });
-  assert.equal(domRes.mode, "dom");
-  assert.equal(domRes.closedCount, 2);
-  assert.equal(domClicks, 2);
-
-  // Empty openWorkflows after closing all tabs triggers Comfy.NewBlankWorkflow + Pinia draft removal.
-  const wf159a = { key: "1", path: "workflows/one.json", isModified: true };
-  const wf159b = { key: "2", path: "workflows/two.json", isModified: true };
-  const draftPaths = [];
-  let blankCmdRan = 0;
-  const store159 = {
-    openWorkflows: [wf159a, wf159b],
-    activeWorkflow: wf159b,
+    openWorkflows: [a,b,c], activeWorkflow: b,
+    removeDraft() { cleared++; },
     async closeWorkflow(wf) {
-      this.openWorkflows = this.openWorkflows.filter((w) => w !== wf);
-      if (this.activeWorkflow === wf) this.activeWorkflow = null;
+      if (wf === c) throw Error("busy");
+      if (wf === a) this.openWorkflows = [b,c];
     },
   };
-  const fakeVueDoc = {
-    querySelector(sel) {
-      if (sel.includes("#vue-app")) {
-        return {
-          __vue_app__: {
-            config: {
-              globalProperties: {
-                $pinia: { _s: new Map([["workflowDraft", { removeDraft(p) { draftPaths.push(p); } }]]) },
-              },
-            },
-          },
-        };
-      }
-      return null;
-    },
-    querySelectorAll: () => [],
+  const appObj = { extensionManager: { workflow: mgr }, graph: { clear() { cleared++; } } };
+  assert.equal(getOpenTabInfo({ appObj }).count, 3);
+  const run = () => forceCloseComfyTabs({ appObj, scope: "keep_active", forceDiscard: true });
+  const result = await run();
+  assert.equal(result.closedCount, 1);
+  assert.equal(result.skippedCount, 1);
+  assert.equal((await run()).closedCount, 0);
+  assert.equal(a.isModified, true);
+  assert.equal(c.isModified, true);
+  mgr.openWorkflows = [b];
+  assert.equal((await forceCloseComfyTabs({ appObj })).closedCount, 0);
+  assert.equal((await forceCloseComfyTabs({ appObj: { graph: appObj.graph } })).closedCount, 0);
+  assert.equal(cleared, 0);
+});
+
+test("Ask First requires confirmation and a stable active workflow, including between closes", async () => {
+  const [a,b,c] = ["a","b","c"].map(key => ({ key, isModified: true }));
+  let calls = 0;
+  const mgr = { openWorkflows:[a,b,c], activeWorkflow:b,
+    closeWorkflow(wf) { calls++; this.openWorkflows = this.openWorkflows.filter(x => x !== wf); }
   };
-  const res159 = await forceCloseComfyTabs({
-    appObj: {
-      extensionManager: {
-        workflow: store159,
-        command: { async execute(id) { if (id === "Comfy.NewBlankWorkflow") blankCmdRan += 1; } },
-      },
-    },
-    doc: fakeVueDoc,
-    win: null,
-    scope: "all_tabs",
-    forceDiscard: true,
-  });
-  assert.equal(res159.closedCount, 2);
-  assert.equal(res159.blanked, true);
-  assert.equal(blankCmdRan, 1);
-  assert.deepEqual(draftPaths, ["workflows/one.json", "workflows/two.json"]);
-  assert.equal(wf159a.isModified, false);
+  const appObj = { extensionManager: { workflow: mgr } };
+  const run = confirm => forceCloseComfyTabs({ appObj, win: { confirm }, forceDiscard:false });
+  assert.equal((await run()).closedCount, 0);
+  assert.equal((await run(() => false)).closedCount, 0);
+  assert.equal(calls, 0);
+  mgr.activeWorkflow = null;
+  assert.equal((await run(() => true)).closedCount, 0);
+  mgr.activeWorkflow = b;
+  assert.equal((await run(() => { mgr.activeWorkflow = c; return true; })).closedCount, 0);
+  mgr.activeWorkflow = b;
+  let confirmations = 0;
+  assert.equal((await run(() => ++confirmations === 1)).closedCount, 1);
+  assert.equal(calls, 1);
+  mgr.openWorkflows = [b];
+  let command;
+  appObj.extensionManager.command = { execute(id) { command = id; } };
+  assert.equal((await run()).closedCount, 0);
+  assert.equal(command, "Workspace.CloseWorkflow");
+  assert.equal(calls, 1);
+});
+
+test("force close moves off the active workflow before releasing its graph", async () => {
+  const wf = { key:"a" }, replacement = { key:"blank" };
+  const workflow = { openWorkflows:[wf], activeWorkflow:wf,
+    closeWorkflow(w) { assert.equal(w, wf); assert.equal(this.activeWorkflow, replacement); this.openWorkflows.shift(); }
+  };
+  const command = { execute(id) {
+    assert.equal(id,"Comfy.NewBlankWorkflow");
+    workflow.activeWorkflow = replacement;
+    workflow.openWorkflows.push(replacement);
+  } };
+  const result = await forceCloseComfyTabs({ appObj:{ extensionManager:{ command, workflow } } });
+  assert.equal(result.closedCount, 1);
+  assert.deepEqual(workflow.openWorkflows, [replacement]);
 });
 
 test("canvas FX resolves palettes, slot compatibility, spark decay, and 2-axis snap guides", () => {

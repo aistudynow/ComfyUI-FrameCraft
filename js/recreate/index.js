@@ -1,63 +1,50 @@
 // Right-click "Recreate node ◈" to rebuild saved nodes cleanly on updated schemas.
 
 import { app } from "../../../scripts/app.js";
-import { linkSlots, restoreOutputLinks, snapshotLinks } from "../shared/graph_links.mjs";
+import { replaceConnectedNode } from "../shared/graph_links.mjs";
 import { isFrameCraftNode, showToast } from "../shared/index.mjs";
+import { widgetsToDict } from "../shared/kv_store.mjs";
 
 function rebuildNode(node) {
-  const graph = node.graph || app.graph;
-  if (!graph) return;
-  let fresh = null;
-  let shot = null;
+  if (!node.graph) return;
+  let fresh;
   try {
-    const values = new Map((node.widgets ?? []).map((w) => [w.name, w.value]));
-    shot = {
-      values,
-      ...snapshotLinks(node, graph),
-      pos: [...node.pos],
-      size: [...node.size],
-      title: node.title,
-      color: node.color,
-      bgcolor: node.bgcolor,
-      mode: node.mode,
-      properties: { ...(node.properties || {}) },
-    };
     fresh = globalThis.LiteGraph.createNode(node.comfyClass || node.type);
-    if (!fresh) throw new Error(`Missing definition for ${node.type}`);
-    graph.add(fresh);
-    fresh.pos = [...shot.pos];
-    if (shot.title != null) fresh.title = shot.title;
-    fresh.color = shot.color ?? undefined;
-    fresh.bgcolor = shot.bgcolor ?? undefined;
-    if (typeof shot.mode === "number") fresh.mode = shot.mode;
-    fresh.properties = { ...(fresh.properties || {}), ...shot.properties };
+    if (!fresh) throw new Error("Node definition unavailable.");
+    fresh.pos = [...node.pos];
+    for (const key of ["title", "color", "bgcolor", "mode", "shape"]) {
+      if (node[key] != null) fresh[key] = node[key];
+    }
+    fresh.flags = { ...fresh.flags, ...node.flags };
+    fresh.properties = { ...fresh.properties, ...node.properties };
+    // Multiline inputs also have DOM elements. Only exclude non-serialized panels.
+    const values = widgetsToDict(node.widgets);
     for (const w of fresh.widgets ?? []) {
-      if (shot.values.has(w.name)) w.value = shot.values.get(w.name);
+      if (w.serialize !== false && Object.hasOwn(values, w.name)) w.value = values[w.name];
     }
-    for (const inp of shot.inputs) {
-      const origin = graph.getNodeById(inp.originId);
-      const slot = fresh.findInputSlot?.(inp.name);
-      if (origin && slot != null && slot >= 0) linkSlots(origin, inp.originSlot, fresh, slot);
-    }
-    for (const out of shot.outputs) {
-      const slot = fresh.findOutputSlot?.(out.name);
-      if (slot == null || slot < 0) continue;
-      for (const t of out.targets) {
-        const targetNode = graph.getNodeById(t.nodeId);
-        if (targetNode) linkSlots(fresh, slot, targetNode, t.slot);
-      }
-    }
+    // Let panels restore their visible controls from the same state as a normal reload.
+    fresh.onConfigure?.({ type: fresh.type, properties: fresh.properties, widgets_values: values });
     const min = fresh.computeSize?.() || [0, 0];
-    fresh.setSize?.([Math.max(shot.size[0], min[0]), Math.max(shot.size[1], min[1])]);
-    graph.remove(node);
-    graph.afterChange?.();
-    app.canvas?.setDirty?.(true, true);
-    showToast({ detail: `Recreated ${fresh.title || fresh.type}.`, life: 2500 });
+    fresh.setSize?.([Math.max(node.size[0], min[0]), Math.max(node.size[1], min[1])]);
+    const owner = app.extensionManager?.workflow?.activeWorkflow;
+    const tracker = owner?.graph === (node.graph.rootGraph ?? node.graph) ? owner.changeTracker : null;
+    const track = tracker?.beforeChange && tracker?.afterChange;
+    if (track) {
+      tracker.captureCanvasState?.();
+      tracker.beforeChange();
+    }
+    try {
+      replaceConnectedNode(node, fresh);
+    } finally {
+      if (track) tracker.afterChange();
+    }
   } catch (err) {
-    if (fresh) graph.remove(fresh);
-    if (shot) restoreOutputLinks(node, shot.outputs, graph);
-    showToast({ severity: "warn", detail: `Could not recreate node: ${err?.message ?? err}` });
+    if (fresh && !fresh.graph && String(fresh.id) === "-1") fresh.onRemoved?.();
+    showToast({ severity: "warn", detail: err?.recovery || "Could not recreate node. Check the node definition and connections." });
+    return;
   }
+  app.canvas?.setDirty?.(true, true);
+  showToast({ detail: `Recreated ${fresh.title || fresh.type}.`, life: 2500 });
 }
 
 app.registerExtension({

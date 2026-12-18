@@ -7,8 +7,24 @@ import math
 import numpy as np
 from PIL import Image, ImageFilter
 
+from ._execution_helpers import raise_if_interrupted, warn_once
 from ._media_helpers import parse_color_rgb
 from ._resize_helpers import INTERPOLATION_MODES, resample_bhwc, snap_multiple
+
+
+_canvas_warnings: set[str] = set()
+
+
+def outer_axis(size: int, before: int, after: int, grid: int) -> tuple[int, int]:
+    """Fit the entire requested region. Leave an odd extra pixel on the far edge."""
+    grid = max(1, int(grid))
+    before, after = max(0, int(before)), max(0, int(after))
+    required = size + before + after
+    outer = ((required + grid - 1) // grid) * grid
+    if snap_multiple(required, grid) < required:
+        warn_once("Canvas rounded up to keep all pixels. Check output size for older workflows.",
+                  _canvas_warnings)
+    return outer, before + (outer - required) // 2
 
 
 @dataclass(frozen=True)
@@ -72,6 +88,7 @@ def transform_pil_frames(
     geometry: dict = {}
 
     for idx, frame in enumerate(frames):
+        raise_if_interrupted()
         rgba = frame.convert("RGBA")
         alpha = rgba.split()[3]
         if abs(s.rotation_degrees) > 1e-4:
@@ -88,12 +105,8 @@ def transform_pil_frames(
         cropped = rgba.crop((cx, cy, cx + cw, cy + ch))
         cropped_alpha = alpha.crop((cx, cy, cx + cw, cy + ch))
 
-        canvas_w = snap_multiple(cw + s.pad_left + s.pad_right, s.canvas_multiple)
-        canvas_h = snap_multiple(ch + s.pad_top + s.pad_bottom, s.canvas_multiple)
-        extra_w = max(0, canvas_w - (cw + s.pad_left + s.pad_right))
-        extra_h = max(0, canvas_h - (ch + s.pad_top + s.pad_bottom))
-        pad_l = s.pad_left + extra_w // 2
-        pad_t = s.pad_top + extra_h // 2
+        canvas_w, pad_l = outer_axis(cw, s.pad_left, s.pad_right, s.canvas_multiple)
+        canvas_h, pad_t = outer_axis(ch, s.pad_top, s.pad_bottom, s.canvas_multiple)
 
         canvas = Image.new("RGB", (canvas_w, canvas_h), fill_rgb)
         prompt_canvas = Image.new("RGB", (canvas_w, canvas_h), (255, 255, 255))

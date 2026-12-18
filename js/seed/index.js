@@ -1,6 +1,6 @@
 // Seed ◈ — responsive Full/Compact seed controller with history & bug fixes.
 
-import { api } from "../../../scripts/app.js";
+import { api } from "../../../scripts/api.js";
 import { app } from "../../../scripts/app.js";
 import { chainCallback, keepDomWidgetWidthAuto, notifyChange } from "../shared/index.mjs";
 import { keepKeyInField } from "../shared/canvas_passthrough.mjs";
@@ -184,7 +184,8 @@ function modeValues(node) {
 }
 
 function seedLinked(node) {
-  return Boolean(node?.inputs?.some((inp) => inp?.name === "seed" && inp.link != null));
+  const i = node?.inputs?.findIndex(inp => inp?.name === "seed");
+  return i >= 0 && (node.inputs[i].link != null || Boolean(node.graph && node.getInputLink?.(i)));
 }
 
 function setModeValue(node, logicalMode) {
@@ -368,6 +369,14 @@ function buildPanel(node) {
   if (!seedW) return null;
   hideWidget(seedW);
   if (modeW) hideWidget(modeW);
+  // ComfyUI injects an extra control for INT widgets named "seed". Retain
+  // its saved key and value, but let the explicit FrameCraft mode advance once.
+  const automatic = node.widgets?.find(w => w.name === "control_after_generate");
+  if (modeW?.name === "mode" && automatic) {
+    hideWidget(automatic);
+    automatic.beforeQueued = undefined;
+    automatic.afterQueued = undefined;
+  }
 
   const root = el("div", "fc-seed");
   const card = el("div", "fc-seed-card");
@@ -512,7 +521,7 @@ function buildPanel(node) {
   if (modeW) chainCallback(modeW, "callback", () => render(state));
 
   api.addEventListener("promptQueued", () => {
-    if (!app.graph?.getNodeById?.(node.id)) return;
+    if (app.graph?.getNodeById?.(node.id) !== node) return;
     const bypassed = node.mode === 2 || node.mode === 4;
     const step = advanceSeedAfterQueue(modeWidget(node)?.value ?? "random", seedW.value, {
       linked: seedLinked(node),
@@ -575,6 +584,7 @@ app.registerExtension({
     if (nodeData?.name !== NODE_CLASS) return;
     hideInputsInDef(nodeData, ["seed"]);
     chainCallback(nodeType.prototype, "onNodeCreated", function () {
+      this.__fcSeedRemoved = false;
       if (readSavedDefaultLook() === "compact") setSeedLook(this, "compact");
       const state = buildPanel(this);
       if (state && seedLook(this) === "compact") {
@@ -584,6 +594,7 @@ app.registerExtension({
     });
     chainCallback(nodeType.prototype, "onConfigure", function () {
       queueMicrotask(() => {
+        if (this.__fcSeedRemoved) return;
         const state = buildPanel(this);
         if (!state) return;
         render(state);
@@ -608,6 +619,7 @@ app.registerExtension({
     });
     chainCallback(nodeType.prototype, "onRemoved", function () {
       closePopup();
+      this.__fcSeedRemoved = true;
       this.__fcSeed?.cleanup?.();
       this.__fcSeed = null;
     });

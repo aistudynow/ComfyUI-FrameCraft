@@ -98,14 +98,14 @@ export function computeModelFrames(model, seconds, snapMode = "nearest", custom 
   else k = Math.floor(kRaw + 0.5);
 
   const frames = Math.max(spec.minFrames, k * spec.step + spec.offset);
-  const actualSeconds = Number((frames / spec.fps).toFixed(2));
+  const actualSeconds = frames / spec.fps;
   const maxFrames = Math.max(
     spec.minFrames,
     Math.floor((spec.maxSeconds * spec.fps - spec.offset) / spec.step + 0.5) * spec.step + spec.offset,
   );
   return {
     frames,
-    seconds: Number(reqSec.toFixed(2)),
+    seconds: reqSec,
     actualSeconds,
     fps: spec.fps,
     maxSeconds: spec.maxSeconds,
@@ -120,16 +120,23 @@ function getLinkRecord(graph, linkId) {
   return graph.getLink?.(linkId) ?? graph.links?.get?.(linkId) ?? graph.links?.[linkId] ?? null;
 }
 
+const LENGTH_NAMES = ["length", "num_frames", "frames", "frame_count"];
+
 function lengthSlotOfNode(node) {
   const inputs = Array.isArray(node?.inputs) ? node.inputs : [];
-  for (const preferred of ["length", "num_frames", "frames", "frame_count"]) {
-    const idx = inputs.findIndex((i) => i?.name === preferred || i?.widget?.name === preferred);
+  for (const preferred of LENGTH_NAMES) {
+    const idx = inputs.findIndex((i) => i?.type === "INT" && (i.name === preferred || i.widget?.name === preferred));
     if (idx >= 0) return { slotIndex: idx, slotName: inputs[idx].name || preferred, needsConvert: false };
   }
   const widgets = Array.isArray(node?.widgets) ? node.widgets : [];
-  for (const preferred of ["length", "num_frames", "frames", "frame_count"]) {
+  for (const preferred of LENGTH_NAMES) {
+    if (inputs.some(i => i?.name === preferred || i?.widget?.name === preferred)) continue;
     const w = widgets.find((entry) => entry?.name === preferred);
-    if (w) return { slotIndex: -1, slotName: w.name, widget: w, needsConvert: true };
+    if (!w || !Number.isInteger(w.value)) continue;
+    const schema = node.constructor?.nodeData?.input;
+    const type = (schema?.required?.[preferred] ?? schema?.optional?.[preferred])?.[0];
+    if (type ? type !== "INT" : w.type && !["number", "slider", "INT"].includes(w.type)) continue;
+    return { slotIndex: -1, slotName: w.name, widget: w, needsConvert: true };
   }
   return null;
 }
@@ -162,23 +169,44 @@ export function findLengthHookTargets(nodes, excludeNodeId = null) {
   return out;
 }
 
-export function connectedLengthHook(originNode, graph) {
-  const outLinks = originNode?.outputs?.[0]?.links;
-  if (!Array.isArray(outLinks) || !outLinks.length) return null;
-  for (const id of outLinks) {
-    const link = getLinkRecord(graph ?? originNode?.graph, id);
-    if (!link) continue;
-    const target = (graph ?? originNode?.graph)?.getNodeById?.(link.target_id);
-    if (!target) continue;
-    const slot = target.inputs?.[link.target_slot];
-    const slotName = String(slot?.name || slot?.widget?.name || "");
-    if (/^(length|num_frames|frames|frame_count)$/i.test(slotName)) {
-      return {
-        target,
-        targetTitle: String(target.title || target.getTitle?.() || target.comfyClass || target.type || "Target"),
-        slotName,
-      };
+// Read direct wires in this graph only. A target's local widget is a fallback,
+// not the effective value of its linked input.
+export function connectedLengthHooks(origin, graph = origin?.graph) {
+  if (!graph || !origin || (origin.graph && origin.graph !== graph)) return [];
+  const result = [];
+  const visit = (target, slotIndex, link, id) => {
+    if (!target || (target.graph && target.graph !== graph)) return;
+    const input = target.inputs?.[slotIndex];
+    if (input?.type !== "INT" || !LENGTH_NAMES.includes(input.name) && !LENGTH_NAMES.includes(input.widget?.name)) return;
+    if (!link || String(link.origin_id) !== String(origin.id) || link.origin_slot !== 0 ||
+        String(link.target_id) !== String(target.id) || link.target_slot !== slotIndex) return;
+    const name = input.widget?.name ?? input.name;
+    result.push({
+      target, slotIndex, slotName: input.name || name, linkId: id,
+      targetTitle: String(target.title || target.getTitle?.() || target.comfyClass || target.type || "Target"),
+      widget: target.widgets?.find(w => w.name === name) ?? null,
+    });
+  };
+  if (typeof origin.getOutputNodes === "function") {
+    for (const target of new Set(origin.getOutputNodes(0) ?? [])) {
+      target.inputs?.forEach((input, index) => {
+        if (input?.type !== "INT") return;
+        const link = typeof target.getInputLink === "function"
+          ? target.getInputLink(index) : getLinkRecord(graph, input.link);
+        if (link) visit(target, index, link, link.id);
+      });
+    }
+  } else {
+    for (const id of new Set(origin.outputs?.[0]?.links ?? [])) {
+      const link = getLinkRecord(graph, id);
+      if (!link) continue;
+      const target = graph.getNodeById?.(link.target_id);
+      if (target?.inputs?.[link.target_slot]?.link === id) visit(target, link.target_slot, link, id);
     }
   }
-  return null;
+  return result;
+}
+
+export function connectedLengthHook(origin, graph) {
+  return connectedLengthHooks(origin, graph)[0] ?? null;
 }

@@ -5,6 +5,7 @@ import { app } from "../../../scripts/app.js";
 import { chainCallback, keepDomWidgetWidthAuto, notifyChange, showToast } from "../shared/index.mjs";
 import { keepKeyInField } from "../shared/canvas_passthrough.mjs";
 import { ensureNodeMinHeight, fillNodeHeight, holdNodeMinWidth, pinVuePanelHeight } from "../shared/panel_layout.mjs";
+import { observeRun } from "../shared/run_events.mjs";
 import { forceCloseComfyTabs, getOpenTabInfo } from "../shared/tab_closer.mjs";
 import { FONT_MONO, FONT_UI, RADIUS_CONTROL, RADIUS_XS, THEME as T } from "../shared/theme.mjs";
 import { hideWidget } from "../shared/widget_visibility.mjs";
@@ -20,22 +21,28 @@ function ensureCss() {
   s.textContent = `
 .fc-showtext{box-sizing:border-box;display:flex;flex-direction:column;gap:5px;width:100%;height:100%;padding:6px 8px 8px;overflow:hidden;background:transparent;font:12px ${FONT_UI};color:${T.inkSoft}}
 .fc-showtext-body{flex:1 1 auto;min-height:70px;overflow:auto;padding:8px;border:1px solid transparent;border-radius:${RADIUS_CONTROL}px;background:${T.well};font:12px/1.45 ${FONT_MONO};white-space:pre-wrap;user-select:text}
-.fc-step{box-sizing:border-box;display:flex;flex-direction:column;gap:6px;width:100%;height:100%;padding:6px 8px 8px;overflow:hidden;background:transparent;font:11.5px ${FONT_UI};color:${T.inkSoft}}
+.fc-step{container-type:inline-size;box-sizing:border-box;display:flex;flex-direction:column;gap:6px;width:100%;height:100%;padding:6px 8px 8px;overflow:hidden;background:transparent;font:11.5px ${FONT_UI};color:${T.inkSoft}}
 .fc-step-bar{display:flex;align-items:center;justify-content:space-between;gap:6px;flex:none}
 .fc-step-stop{height:22px;padding:0 10px;border:none;border-radius:${RADIUS_XS}px;background:${T.dangerSoft};color:${T.dangerInk};font:700 10.5px ${FONT_UI};cursor:pointer}
-.fc-step-stage{position:relative;flex:1 1 auto;min-height:130px;border:1px solid transparent;border-radius:${RADIUS_CONTROL}px;background:${T.well};overflow:hidden;display:flex;align-items:center;justify-content:center}
+.fc-step-stop:disabled{cursor:default;opacity:.6}
+@container (max-width:295px){.fc-step-bar{flex-direction:column;align-items:stretch}}
+.fc-step-stage{position:relative;flex:1 1 auto;min-height:90px;border:1px solid transparent;border-radius:${RADIUS_CONTROL}px;background:${T.well};overflow:hidden;display:flex;align-items:center;justify-content:center}
 .fc-step-stage img{position:absolute;inset:0;margin:auto;max-width:100%;max-height:100%;object-fit:contain}
 .fc-size-bar{box-sizing:border-box;padding:6px 8px;overflow:hidden;background:transparent;color:${T.brandInk};font:600 11.5px ${FONT_MONO};text-align:center}
 .fc-closetabs{box-sizing:border-box;display:flex;flex-direction:column;gap:6px;width:100%;padding:7px 8px 8px;overflow:hidden;background:transparent;font:11.5px ${FONT_UI};color:${T.inkSoft}}
 .fc-ct-head{display:flex;align-items:center;justify-content:space-between;gap:6px}
 .fc-ct-stat{font:500 11px ${FONT_UI};color:${T.label};overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .fc-ct-badge{flex:none;padding:2px 7px;border-radius:999px;background:${T.brandSoft};color:${T.brandInk};font:600 10.5px ${FONT_MONO}}
-.fc-ct-pills{display:grid;grid-template-columns:1fr 1fr;gap:4px}
-.fc-ct-pills button,.fc-ct-opts button{height:24px;border:1px solid transparent;border-radius:${RADIUS_XS}px;background:${T.fill};color:${T.label};font:600 10.5px ${FONT_UI};cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.fc-ct-pills button.on{background:${T.brand};color:${T.onBrand}}
-.fc-ct-opts{display:grid;grid-template-columns:1fr 1fr;gap:4px}
-.fc-ct-opts button.on{background:${T.warmSoft};color:${T.warmInk}}
-.fc-ct-opts button.force.on{background:${T.coralSoft};color:${T.coralInk}}
+.fc-closetabs{container-type:inline-size}
+.fc-ct-options{display:grid;gap:4px}
+.fc-ct-options label{display:flex;align-items:center;justify-content:space-between;gap:5px}
+.fc-ct-options select{height:24px;min-width:0;width:70%;border:1px solid ${T.borderSoft};border-radius:${RADIUS_XS}px;background:${T.fill};color:${T.ink};font:inherit}
+.fc-ct-options input{appearance:none;position:relative;width:30px;height:17px;margin:1px 0;border:1px solid ${T.borderSoft};border-radius:12px;background:${T.fill};cursor:pointer}
+.fc-ct-options input::before{content:"";position:absolute;inset:2px auto 2px 2px;width:11px;border-radius:50%;background:${T.ink}}
+.fc-ct-options input:checked{background:${T.dangerSoft};border-color:${T.dangerInk}}
+.fc-ct-options input:checked::before{left:15px;background:${T.dangerInk}}
+.fc-ct-options input:focus-visible{outline:2px solid ${T.brandInk};outline-offset:1px}
+@container (min-width:440px){.fc-ct-options{grid-template-columns:1fr 1fr}.fc-ct-options label:last-child{grid-column:1/-1}}
 .fc-ct-go{height:30px;width:100%;border:1px solid transparent;border-radius:${RADIUS_CONTROL}px;background:${T.brand};color:${T.onBrand};font:700 11.5px ${FONT_UI};cursor:pointer}
 .fc-ct-go.danger{background:${T.dangerSoft};color:${T.dangerInk}}
 .fc-ct-go:disabled{opacity:.6;cursor:wait}
@@ -63,16 +70,10 @@ function ensureCss() {
   document.head.append(s);
 }
 
-async function runTabClose({ scope = "all_tabs", forceDiscard = true } = {}) {
-  const res = await forceCloseComfyTabs({ appObj: app, scope, forceDiscard });
-  const msg = res.closedCount > 0
-    ? `Closed ${res.closedCount} workflow tab(s)${res.blanked ? " and cleared canvas" : ""}.`
-    : res.blanked
-      ? "Cleared active workflow to a blank canvas."
-      : scope === "keep_active"
-        ? "No other tabs open to close."
-        : "No open workflow tabs found to close.";
-  showToast({ severity: res.closedCount > 0 || res.blanked ? "success" : "info", detail: msg });
+async function runTabClose(options) {
+  const res = await forceCloseComfyTabs({ appObj: app, ...options });
+  const msg = `Closed ${res.closedCount} · Skipped ${res.skippedCount}`;
+  showToast({ severity: res.reason ? "warn" : "info", detail: [msg, res.reason].filter(Boolean).join(". ") });
   return { ...res, message: msg };
 }
 
@@ -140,6 +141,10 @@ function openCloseTabsPopover(anchorEl) {
   forceBtn.type = "button";
   forceBtn.className = "fc-ct-pop-btn";
   const syncForce = () => {
+    allBtn.textContent = forceDiscard ? "Force Close All Tabs" : "Close All Tabs";
+    otherBtn.textContent = forceDiscard ? "Force Close Other Tabs" : "Close Other Tabs";
+    forceBtn.setAttribute("role", "switch");
+    forceBtn.setAttribute("aria-checked", String(forceDiscard));
     forceBtn.textContent = forceDiscard ? "Unsaved Prompts: Force Discard (ON)" : "Unsaved Prompts: Ask First (OFF)";
   };
   forceBtn.onclick = () => { forceDiscard = !forceDiscard; syncForce(); };
@@ -174,12 +179,13 @@ function openCloseTabsPopover(anchorEl) {
   const onKey = (e) => {
     if (e.key === "Escape") closeTabsPopover();
   };
-  setTimeout(() => {
+  const attach = setTimeout(() => {
     window.addEventListener("pointerdown", onDown, true);
     window.addEventListener("keydown", onKey, true);
   }, 0);
   activePopover = {
     cleanup() {
+      clearTimeout(attach);
       window.removeEventListener("pointerdown", onDown, true);
       window.removeEventListener("keydown", onKey, true);
       pop.remove();
@@ -323,13 +329,14 @@ app.registerExtension({
         const stopBtn = document.createElement("button");
         stopBtn.type = "button";
         stopBtn.className = "fc-step-stop";
-        stopBtn.textContent = "STOP RUN";
-        stopBtn.onclick = () => api.interrupt?.();
+        stopBtn.textContent = "Stop this run";
+        stopBtn.disabled = true;
+        status.setAttribute("role", "status");
         bar.append(status, stopBtn);
 
         const stage = document.createElement("div");
         stage.className = "fc-step-stage";
-        const img = document.createElement("img");
+        let img = document.createElement("img");
         stage.append(img);
         root.append(bar, stage);
 
@@ -339,15 +346,72 @@ app.registerExtension({
         fillNodeHeight(dom, { minWidth: 260, minHeight: 180, minNodeSize: [260, 180], exactMinWidth: true });
         ensureNodeMinHeight(this);
 
-        api.addEventListener("b_preview", (event) => {
-          const blob = event?.detail;
+        const abort = new AbortController();
+        let pending, frame = 0, release;
+        const clearPending = () => {
+          cancelAnimationFrame(frame);
+          frame = 0;
+          pending = null;
+          release?.();
+        };
+        const current = observeRun(api, this, abort.signal, (label) => {
+          clearPending();
+          status.textContent = label;
+          stopBtn.disabled = label !== "Running" || typeof api.cancelJob !== "function";
+        }, (blob) => {
           if (!(blob instanceof Blob)) return;
-          const url = URL.createObjectURL(blob);
-          img.onload = () => URL.revokeObjectURL(url);
-          img.src = url;
-          status.textContent = "Sampling live...";
+          pending = blob;
+          if (frame) return;
+          frame = requestAnimationFrame(() => {
+            frame = 0;
+            release?.();
+            if (!current()) return;
+            const url = URL.createObjectURL(pending);
+            pending = null;
+            const probe = new Image();
+            release = () => {
+              probe.onload = probe.onerror = null;
+              URL.revokeObjectURL(url);
+              release = null;
+            };
+            probe.onload = () => {
+              release();
+              if (!current()) return;
+              img.replaceWith(probe);
+              img = probe;
+              status.textContent = "Sampling live";
+            };
+            probe.onerror = () => {
+              release();
+              status.textContent = "Preview unavailable";
+            };
+            probe.src = url;
+          });
         });
-        api.addEventListener("execution_success", () => { status.textContent = "Finished"; });
+        stopBtn.onclick = async () => {
+          const id = current();
+          stopBtn.disabled = true;
+          if (!id || typeof api.cancelJob !== "function") {
+            status.textContent = "Run unavailable";
+            return;
+          }
+          status.textContent = "Stopping…";
+          try {
+            const result = await api.cancelJob(id);
+            if (current() === id && !result?.cancelled) status.textContent = "Run unavailable";
+          } catch {
+            if (current() === id) {
+              status.textContent = "Stop failed. Retry";
+              stopBtn.disabled = false;
+            }
+          }
+        };
+        chainCallback(this, "onRemoved", () => {
+          abort.abort();
+          clearPending();
+          img.removeAttribute("src");
+          stopBtn.onclick = null;
+        });
       });
     }
 
@@ -374,40 +438,34 @@ app.registerExtension({
         badge.textContent = "Tabs: --";
         head.append(stat, badge);
 
-        const pills = document.createElement("div");
-        pills.className = "fc-ct-pills";
-        const scopeBtns = [];
-        for (const [val, lbl] of [["all_tabs", "All Tabs"], ["keep_active", "Keep Active"]]) {
-          const b = document.createElement("button");
-          b.type = "button";
-          b.textContent = lbl;
-          b.onclick = () => {
-            if (scopeW) scopeW.value = val;
+        const opts = document.createElement("div");
+        opts.className = "fc-ct-options";
+        stat.setAttribute("role", "status");
+        function field(title, widget, choices) {
+          const label = document.createElement("label");
+          const el = document.createElement(choices ? "select" : "input");
+          if (choices) {
+            for (const [value, text] of choices) el.add(new Option(text, value));
+          } else {
+            el.type = "checkbox";
+            el.setAttribute("role", "switch");
+          }
+          el.onchange = () => {
+            widget.value = choices ? el.value : el.checked;
+            widget.callback?.(widget.value);
             sync();
             notifyChange();
           };
-          pills.append(b);
-          scopeBtns.push([val, b]);
+          label.append(title, el);
+          opts.append(label);
+          return el;
         }
-
-        const opts = document.createElement("div");
-        opts.className = "fc-ct-opts";
-        const trigBtn = document.createElement("button");
-        trigBtn.type = "button";
-        trigBtn.onclick = () => {
-          if (trigW) trigW.value = trigW.value === "button_and_execute" ? "button_only" : "button_and_execute";
-          sync();
-          notifyChange();
-        };
-        const forceBtn = document.createElement("button");
-        forceBtn.type = "button";
-        forceBtn.className = "force";
-        forceBtn.onclick = () => {
-          if (forceW) forceW.value = !(forceW.value !== false);
-          sync();
-          notifyChange();
-        };
-        opts.append(trigBtn, forceBtn);
+        const scopeField = field("Scope", scopeW, [["all_tabs", "All Tabs"], ["keep_active", "Keep Active"]]);
+        const trigger = field("Trigger", trigW, [["button_only", "Button Only"], ["button_and_execute", "Button + Queue"]]);
+        const discard = field("Discard unsaved changes", forceW);
+        for (const event of ["pointerdown", "mousedown", "dblclick", "keydown"]) {
+          opts.addEventListener(event, e => e.stopPropagation());
+        }
 
         const goBtn = document.createElement("button");
         goBtn.type = "button";
@@ -423,27 +481,31 @@ app.registerExtension({
           const scope = scopeW?.value === "keep_active" ? "keep_active" : "all_tabs";
           const onExec = trigW?.value === "button_and_execute";
           const force = forceW?.value !== false;
-          for (const [v, b] of scopeBtns) b.classList.toggle("on", scope === v);
-          trigBtn.classList.toggle("on", onExec);
-          trigBtn.textContent = onExec ? "Run: Button + Queue" : "Run: Button Only";
-          forceBtn.classList.toggle("on", force);
-          forceBtn.textContent = force ? "Force: Discard" : "Force: Prompt";
-          goBtn.classList.toggle("danger", scope === "all_tabs" && force);
+          scopeField.value = scope;
+          trigger.value = onExec ? "button_and_execute" : "button_only";
+          discard.checked = force;
+          discard.title = force ? "Discard without asking" : "Ask First";
+          goBtn.classList.toggle("danger", force);
           goBtn.textContent = scope === "all_tabs"
-            ? (force ? "Force Close All Tabs" : "Close All Tabs")
-            : (force ? "Force Close Other Tabs" : "Close Other Tabs");
+            ? (force ? "Force Close All Tabs" : "Close All Tabs · Ask First")
+            : (force ? "Force Close Other Tabs" : "Close Other Tabs · Ask First");
           refreshCount();
         };
 
+        let disposed = false, pending = 0;
+        const isCurrent = () => !disposed && this.graph?.getNodeById?.(this.id) === this &&
+          (this.graph === app.graph || this.graph?.rootGraph === app.rootGraph);
         const runAction = async (overrideScope, overrideForce) => {
-          if (busy) return;
+          if (busy || !isCurrent()) return;
           busy = true;
           goBtn.disabled = true;
           try {
             const scope = overrideScope ?? (scopeW?.value === "keep_active" ? "keep_active" : "all_tabs");
             const forceDiscard = overrideForce ?? (forceW?.value !== false);
-            const res = await runTabClose({ scope, forceDiscard });
+            const res = await runTabClose({ scope, forceDiscard, isCurrent });
+            if (disposed) return;
             stat.textContent = res.message;
+            stat.title = res.reason;
             refreshCount();
           } finally {
             busy = false;
@@ -453,27 +515,81 @@ app.registerExtension({
 
         goBtn.onclick = () => { void runAction(); };
 
-        root.append(head, pills, opts, goBtn);
+        root.append(head, opts, goBtn);
         const dom = this.addDOMWidget("fc_closetabs", "fc_closetabs", root, { serialize: false, hideOnZoom: false });
         keepDomWidgetWidthAuto(dom);
         dom.serialize = false;
-        dom.computeSize = (w) => [Math.max(290, Number(w || 290)), 148];
+        dom.computeSize = (w) => [Math.max(290, Number(w || 290)), 168];
         pinVuePanelHeight(dom);
-        dom.options.minNodeSize = [290, 148];
+        dom.options.minNodeSize = [290, 168];
         holdNodeMinWidth(dom, 290);
         ensureNodeMinHeight(this);
         sync();
         chainCallback(this, "onConfigure", sync);
         chainCallback(this, "onMouseEnter", refreshCount);
 
-        const pollTimer = setInterval(refreshCount, 1800);
-        chainCallback(this, "onRemoved", () => clearInterval(pollTimer));
-        chainCallback(this, "onExecuted", (out) => {
-          const info = out?.fc_close_tabs?.[0];
-          if (info?.execute) {
-            setTimeout(() => { void runAction(info.scope, info.force_discard); }, 75);
-          }
+        // An onExecuted callback can be replayed without a new run. Require
+        // ComfyUI's matching stamped event and the original set of open tabs.
+        const events = new AbortController();
+        const { signal } = events;
+        const delivered = new WeakSet();
+        let run;
+        const manager = () => app.extensionManager?.workflow;
+        const reset = () => {
+          run = null;
+          clearTimeout(pending);
+        };
+        api.addEventListener("execution_start", ({ detail }) => {
+          if (trigW?.value !== "button_and_execute" || !isCurrent()) return;
+          reset();
+          const owner = manager()?.activeWorkflow;
+          const rootGraph = this.graph.rootGraph ?? this.graph;
+          if (!owner || !detail?.prompt_id || !detail.workflow_id || detail.workflow_id !== rootGraph.id ||
+              owner.graph !== rootGraph || !Array.isArray(manager().openWorkflows)) return;
+          run = { id: detail.prompt_id, owner, tabs: manager().openWorkflows.map(tab => [tab, tab.path]) };
+        }, { signal });
+        for (const type of ["execution_interrupted", "execution_error"]) {
+          api.addEventListener(type, ({ detail }) => {
+            if (run && detail?.prompt_id === run.id) reset();
+          }, { signal });
+        }
+        api.addEventListener("reconnecting", reset, { signal });
+        chainCallback(this, "onRemoved", () => {
+          disposed = true;
+          events.abort();
+          reset();
         });
+        chainCallback(this, "onExecuted", (out) => {
+          if (out?.fc_close_tabs) delivered.add(out);
+        });
+        api.addEventListener("executed", ({ detail }) => {
+          const info = detail?.output?.fc_close_tabs?.[0];
+          if (!info?.execute || !isCurrent()) return;
+          const root = this.graph.rootGraph ?? this.graph;
+          const direct = this.graph === root && String(detail.display_node || detail.node) === String(this.id);
+          if (!run || detail.prompt_id !== run.id || detail.workflow_id !== root.id) {
+            if (direct) stat.textContent = "Run unavailable";
+            return;
+          }
+          if (!direct && this.graph === root) return;
+          const started = run;
+          clearTimeout(pending);
+          pending = setTimeout(() => {
+            // A subgraph's local id alone is ambiguous. Require host routing.
+            if (!direct && !delivered.has(detail.output)) return;
+            const mgr = manager();
+            if (started !== run || started.owner !== mgr?.activeWorkflow ||
+                started.tabs.length !== mgr.openWorkflows.length ||
+                !started.tabs.every(([tab, path]) => mgr.openWorkflows.includes(tab) && tab.path === path) ||
+                trigW?.value !== "button_and_execute" || info.scope !== scopeW?.value ||
+                info.force_discard !== forceW?.value) {
+              stat.textContent = "Tabs changed or run unavailable";
+              return;
+            }
+            reset();
+            void runAction(info.scope, info.force_discard);
+          }, 75);
+        }, { signal });
       });
     }
 
