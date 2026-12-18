@@ -20,7 +20,12 @@ guided-filter = ["opencv-contrib-python"]
 matting = ["pymatting>=1.1"]
 jxl = ["pillow-jxl-plugin"]
 
+[project.urls]
+Repository = "https://github.com/aistudynow/ComfyUI-FrameCraft"
+Documentation = "https://github.com/aistudynow/ComfyUI-FrameCraft/blob/main/DOCS.md"
+"Bug Tracker" = "https://github.com/aistudynow/ComfyUI-FrameCraft/issues"
+
 [tool.comfy]
-PublisherId = "framecraft"
+PublisherId = "aistudynow"
 DisplayName = "FrameCraft"
 requires-comfyui = ">=0.27.1"
